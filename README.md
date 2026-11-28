@@ -104,14 +104,34 @@ with the buttons in the top left:
   own edges. When detection fails outright the corners start at the edges and
   the sidebar says why.
 - The **cleaned result** view shows what will be saved: the sheet squared up
-  and cropped, with
-  - **Even out the lighting**: the paper becomes one even, neutral white,
-    however the light fell on it,
-  - **Even out the blacks**: ink that glare turned grey in places is brought
-    back to the same black everywhere,
-  - **Make the darkest ink black**: a final contrast stretch.
+  and cropped, the paper turned white and the ink black. Colours keep the
+  hue and saturation they have in the photo: every pixel is only made
+  lighter or darker as a whole, never shifted per colour channel.
+- **Colours and tones** starts from a preset and lets you change each part:
 
-  Each step can be switched off.
+  | Preset | What it is for |
+  | --- | --- |
+  | *Natural colours* (default) | white paper, mid-tones halfway between the photo and a full lift |
+  | *As in the photo* | white paper, grey washes and colours as dark as the photo shows them |
+  | *Bright and clean* | everything lifted with the paper, a little paper grain wiped out |
+  | *Crisp ink drawing* | dark mid-tones, clean paper, glare on the ink evened out |
+  | *Vivid colours* | 25 % more saturation |
+  | *Straighten only* | no colour or tone change at all |
+
+  - **Paper white**: how bright the paper ends up (250, just shy of pure white).
+  - **Neutral paper**: 100 % removes the colour cast of the light, 0 % keeps it.
+  - **Keep mid-tones**: 0 % lifts everything with the paper (bright, can look
+    bleached), 100 % keeps a mid grey where the photo had it, more is darker.
+  - **Ink to black**: how much of the haze over the darkest ink is taken out.
+  - **Saturation**: 100 % leaves colours as they are.
+  - **Clean paper**: pushes everything within that much of the paper to pure
+    white, wiping out grain and faint smudges (and very light washes).
+  - **Even out the lighting**: the paper becomes one even white, however the
+    light fell on it.
+  - **Even out glare on the ink**: measures the black level locally, for ink
+    that glare turned grey in places.
+
+  Changing a control by hand shows *Custom*, or the preset it now matches.
 - The **loupe** follows the pointer and shows the cleaned version of the spot
   underneath. Over the original photo that makes a before / after
   comparison right where you look; over the result it is a magnifier once
@@ -124,9 +144,8 @@ with the buttons in the top left:
   A4 / A3, or type `3:2`, `297 x 210` and so on. Left at *From the photo* the
   ratio is measured, which is a little less exact when the photo is taken at
   a steep angle.
-- **Trim each edge** cuts a sliver (0.5 % of the width by default) off every
-  side so no table or paper-edge shadow survives; **Paper white** sets how
-  bright the paper ends up (250 by default, just shy of pure white).
+- **Trim edges** cuts a sliver (0.5 % of the width by default) off every
+  side so no table or paper-edge shadow survives.
 - **Save result as…** writes `<name>_clean.png` next to the photo.
 - **Clean a whole folder…** runs every photo in a folder with the current
   settings and automatic corners, writing `<name>_clean.png` files to a folder

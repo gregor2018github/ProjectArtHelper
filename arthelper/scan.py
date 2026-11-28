@@ -5,11 +5,14 @@ No tkinter here, so it can be exercised headlessly. The pipeline is:
 1. `detect_corners` finds the four corners of the sheet of paper (paper is
    nearly colourless, the table behind it is not).
 2. `straighten` fixes the perspective and crops to the paper.
-3. `flatten_lighting` fits a smooth surface to the blank paper and divides it
-   out, so the paper ends up an even, neutral white.
-4. `flatten_blacks` does the same for the black level (glare turns ink grey
-   in places), using the darkest ink as reference.
-5. `set_black_point` stretches the darkest ink to true black.
+3. `measure_paper` finds the blank paper: a smooth brightness surface fitted
+   to it (the lighting) and its colour cast.
+4. `measure_black` finds the black level of the ink, locally or globally.
+5. `correct_tones` maps paper to white and black to black on *brightness
+   only*, scaling R, G and B of each pixel by one common factor, so hue and
+   saturation stay what the photo had. The tone curve between the two is a
+   gamma that by default keeps the photo's mid-tones where they were, rather
+   than lifting them with the paper (which reads as bleached out).
 
 `clean_scan` runs 2-5 for one photo and `clean_folder` the whole lot for a
 folder of them. This began life as the stand-alone ``wobbly_fix.py``, written
@@ -46,18 +49,37 @@ class ScanSettings:
     Attributes:
         inset: Fraction of the paper width trimmed off every edge, so no
             background or paper-edge shadow survives.
-        white: Target brightness for the paper (0-255).
         ratio: Known long/short side ratio of the paper (1.414 for A sizes),
             or None to measure it from the photo.
-        lighting / blacks / black_point: Switch the individual tone steps.
+        tones: Correct colours and tones at all; False only straightens.
+        white: Target brightness for the paper (0-255).
+        lighting: Even out a lighting gradient across the sheet.
+        neutral: How far the paper's tint is turned to neutral white
+            (0 keeps the photo's colour cast, 1 removes it).
+        midtones: How much of the photo's own mid-tones survive making the
+            paper white. 0 scales everything up with the paper (bright, the
+            old behaviour); 1 keeps a mid grey where the photo had it; more
+            than 1 darkens beyond the photo.
+        ink: Fraction of the measured black level (glare, camera haze) that
+            is taken out; 1 makes the darkest ink true black.
+        even_blacks: Measure that black level locally rather than once for
+            the whole sheet, for glare that greys the ink in places.
+        saturation: Colour saturation, 1 unchanged.
+        clean_paper: Fraction just below the paper level that is pushed to
+            full white too, which wipes out paper grain and faint smudges.
     """
 
     inset: float = 0.005
-    white: int = 250
     ratio: float | None = None
+    tones: bool = True
+    white: int = 250
     lighting: bool = True
-    blacks: bool = True
-    black_point: bool = True
+    neutral: float = 1.0
+    midtones: float = 1.0
+    ink: float = 1.0
+    even_blacks: bool = False
+    saturation: float = 1.0
+    clean_paper: float = 0.0
 
 
 # --------------------------------------------------------------------------- #
@@ -101,6 +123,11 @@ def max_filter(a: np.ndarray, size: int) -> np.ndarray:
 
 def _saturation(image: Image.Image) -> np.ndarray:
     return np.asarray(image.convert("RGB").convert("HSV"))[..., 1]
+
+
+def _brightest(rgb: np.ndarray) -> np.ndarray:
+    """Per-pixel maximum of R, G and B (much faster than ``max(axis=-1)``)."""
+    return np.maximum(np.maximum(rgb[..., 0], rgb[..., 1]), rgb[..., 2])
 
 
 def _gray(image: Image.Image) -> np.ndarray:
@@ -358,6 +385,10 @@ def map_point(matrix: np.ndarray, x: float, y: float) -> tuple[float, float]:
 # --------------------------------------------------------------------------- #
 # 3. Tone correction
 # --------------------------------------------------------------------------- #
+LUMA = np.array([0.299, 0.587, 0.114], np.float32)  # same weights as `_gray`
+STRIP_ROWS = 512  # rows tone-corrected at a time, to keep float copies small
+
+
 def _poly_exponents(degree: int) -> list[tuple[int, int]]:
     return [(i, j) for i in range(degree + 1) for j in range(degree + 1 - i)]
 
@@ -367,103 +398,254 @@ def _poly_terms(x: np.ndarray, y: np.ndarray, degree: int) -> np.ndarray:
     return np.stack([x**i * y**j for i, j in _poly_exponents(degree)], axis=1)
 
 
-def _poly_surface(coef: np.ndarray, w: int, h: int, degree: int) -> np.ndarray:
+def _poly_surface(
+    coef: np.ndarray, w: int, h: int, degree: int, rows: tuple[int, int] | None = None
+) -> np.ndarray:
     """Evaluate the fitted polynomial on every pixel, one outer product a term.
 
     Building the full design matrix would cost six full-size float64 planes;
-    the terms are separable, so this needs one float32 plane.
+    the terms are separable, so this needs one float32 plane. `rows` limits it
+    to a horizontal strip (start, end) of the full image.
     """
+    y0, y1 = rows if rows is not None else (0, h)
     u = np.arange(w, dtype=np.float32) / w
-    v = np.arange(h, dtype=np.float32) / h
-    out = np.zeros((h, w), np.float32)
+    v = np.arange(y0, y1, dtype=np.float32) / h
+    out = np.zeros((y1 - y0, w), np.float32)
     for c, (i, j) in zip(coef, _poly_exponents(degree)):
         out += np.float32(c) * np.outer(v**j, u**i)
     return out
 
 
-def flatten_lighting(image: Image.Image, white: int, degree: int = 2) -> Image.Image:
-    """Remove the lighting gradient using the blank paper as reference.
+def _fit_envelope(
+    xs: np.ndarray, ys: np.ndarray, vals: np.ndarray, degree: int, upper: bool, tol: float
+) -> np.ndarray:
+    """Fit a smooth surface to the upper (or lower) envelope of samples.
 
-    Blank paper pixels (locally brightest, unsaturated, away from ink) get a
-    smooth surface fitted on luminance. Dividing by it makes the paper even;
-    one global white balance then makes it neutral. Fitting per colour
-    channel would tint areas far from any blank paper.
+    Refits a few times, each time dropping samples more than `tol` on the
+    wrong side of the surface - for the paper, grey washes wide enough to
+    pass as blank paper; for the ink, washes with no true black nearby.
+    """
+    design = _poly_terms(xs, ys, degree)
+    keep = np.ones(len(vals), bool)
+    coef = np.zeros(design.shape[1])
+    for _ in range(4):
+        if keep.sum() < design.shape[1] * 4:
+            break
+        coef, *_ = np.linalg.lstsq(design[keep], vals[keep], rcond=None)
+        resid = vals - design @ coef
+        keep = resid > -tol if upper else resid < tol
+    return coef
+
+
+@dataclass(frozen=True)
+class Paper:
+    """What the blank paper looks like in the straightened photo.
+
+    Attributes:
+        coef: Polynomial (in x / w, y / h) for the paper brightness at every
+            point, or None when the lighting is taken as even.
+        level: Typical paper brightness (0-255), what the midtone curve and
+            an even-lighting correction go by.
+        tint: Paper colour relative to its own brightness, per channel
+            (1, 1, 1 for neutral paper).
+        degree: Degree of `coef`.
+    """
+
+    coef: np.ndarray | None
+    level: float
+    tint: np.ndarray
+    degree: int = 2
+
+    def surface(self, w: int, h: int, rows: tuple[int, int]) -> np.ndarray | float:
+        if self.coef is None:
+            return self.level
+        return np.clip(_poly_surface(self.coef, w, h, self.degree, rows), 1, None)
+
+    def at(self, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        """Paper brightness at sample points given as fractions 0..1."""
+        if self.coef is None:
+            return np.full(len(xs), self.level)
+        return np.clip(_poly_terms(xs, ys, self.degree) @ self.coef, 1, None)
+
+
+def measure_paper(image: Image.Image, lighting: bool = True, degree: int = 2) -> Paper:
+    """Find the blank paper and fit its brightness and colour.
+
+    Blank paper is locally brightest, unsaturated and away from ink; the ink
+    mask is grown so stroke edges and grey washes do not leak into it. With
+    `lighting` a smooth surface is fitted to its upper envelope (fitting on
+    brightness only - per colour channel would tint areas far from blank
+    paper); without, one level is used for the whole sheet.
 
     Raises:
-        ScanError: If there is too little blank paper to go on.
+        ScanError: If `lighting` is asked for and there is too little blank
+            paper to go on. Without it, the brightest pixels stand in.
     """
     w, h = image.size
     rgb = np.asarray(image.convert("RGB"))
     gray = _gray(image)
     sat = _saturation(image)
 
-    # Paper = locally bright and unsaturated; grow the ink mask so stroke
-    # edges and grey washes don't leak into the paper estimate.
     local_bg = max_filter(gray, 41)
     paper = (gray > local_bg.astype(np.int16) - 12) & (sat < 60)
     ink = max_filter((~paper).astype(np.uint8), 25)
     ys, xs = np.nonzero(ink == 0)
-    if len(xs) < 1000:
-        raise ScanError("Too little blank paper to even out the lighting.")
+    found = len(xs) >= 1000
+    if not found:
+        if lighting:
+            raise ScanError("Too little blank paper to even out the lighting.")
+        flat = gray.ravel()
+        bright = flat >= np.percentile(flat, 99)  # the brightest 1 % stand in for paper
+        ys, xs = np.divmod(np.flatnonzero(bright), w)
 
     step = max(1, len(xs) // 40000)  # a coarse sample is plenty and fast
     xs, ys = xs[::step], ys[::step]
-    coef, *_ = np.linalg.lstsq(
-        _poly_terms(xs / w, ys / h, degree), gray[ys, xs].astype(np.float64), rcond=None
-    )
-    surface = np.clip(_poly_surface(coef, w, h, degree), 1, None)
+    vals = gray[ys, xs].astype(np.float64)
+    coef = None
+    if lighting:
+        coef = _fit_envelope(xs / w, ys / h, vals, degree, upper=True, tol=8)
+        fitted = np.clip(_poly_terms(xs / w, ys / h, degree) @ coef, 1, None)
+        keep = vals > fitted - 8
+        level = float(np.median(fitted[keep]))
+    else:
+        keep = np.ones(len(vals), bool)
+        level = float(np.median(vals))
+    tint = np.ones(3)
+    if found:  # the stand-in is the brightest colour, not paper: no balancing on it
+        colour = rgb[ys[keep], xs[keep]].astype(np.float64)
+        tint = np.median(colour / np.maximum(vals[keep], 1)[:, None], axis=0)
+        tint = tint / float(tint @ LUMA) if tint.min() > 0.05 else np.ones(3)
+    return Paper(coef, max(level, 1.0), tint, degree)
 
-    flat = rgb.astype(np.float32) / surface[..., None]
-    gains = white / np.median(flat[ys, xs], axis=0)  # neutral white balance
-    return Image.fromarray(np.clip(flat * gains.astype(np.float32), 0, 255).astype(np.uint8))
+
+@dataclass(frozen=True)
+class Black:
+    """The black level of the ink, as a fraction of the paper brightness.
+
+    Attributes:
+        coef: Polynomial for a black level that varies over the sheet, or
+            None for one `level` everywhere.
+        level: The single level, or the highest the surface may reach: a
+            polynomial fitted to scattered ink extrapolates wildly over
+            blank areas, and must not invent glare there.
+        degree: Degree of `coef`.
+    """
+
+    coef: np.ndarray | None
+    level: float
+    degree: int = 2
+
+    def surface(self, w: int, h: int, rows: tuple[int, int]) -> np.ndarray | np.float32:
+        if self.coef is None:
+            return np.float32(self.level)
+        return np.clip(_poly_surface(self.coef, w, h, self.degree, rows), 0, self.level)
 
 
-def flatten_blacks(
-    image: Image.Image, white: int, degree: int = 2, window: int = 61, max_black: int = 140
-) -> Image.Image:
-    """Even out the black level, e.g. ink that looks grey under glare.
+def measure_black(
+    image: Image.Image, paper: Paper, local: bool, degree: int = 1,
+    window: int = 61, max_black: float = 0.35,
+) -> Black:
+    """Find how dark the darkest ink is, relative to the paper.
 
-    The mirror image of `flatten_lighting`: in every neighbourhood that holds
-    ink, the darkest value is taken as "what black looks like here". A smooth
-    surface is fitted to the lower envelope of those samples, and each pixel
-    is remapped so local black goes to 0 while paper white stays at `white`.
-    Local minima brighter than `max_black` are blank paper or light washes,
-    and are ignored.
+    With `local`, every neighbourhood that holds ink offers its darkest value
+    as "what black looks like here", and a smooth surface is fitted to the
+    lower envelope (glare turns ink grey in places) - a plane by default,
+    since a curved fit to scattered ink bends up over blank areas and greys
+    out colours there. Neighbourhoods whose
+    darkest value is above `max_black` are blank paper or light washes and
+    are ignored. Otherwise, or with too little ink to fit, one level is taken
+    for the whole sheet from its darkest pixels.
+
+    "Dark" is judged by the brightest channel, not by luminance: black ink is
+    dark in all three, while a strong red or blue is dark in luminance only
+    and would otherwise pass for greyed-out black and get darkened.
     """
     w, h = image.size
-    gray = _gray(image)
-    local_min = min_filter(gray, window)
+    gray = _brightest(np.asarray(image.convert("RGB")))
+    if local:
+        local_min = min_filter(gray, window)
+        step = window // 3
+        gy, gx = np.mgrid[step // 2 : h : step, step // 2 : w : step]
+        xs, ys = gx.ravel() / w, gy.ravel() / h
+        vals = local_min[gy, gx].ravel() / paper.at(xs, ys)
+        keep = vals < max_black
+        if keep.sum() >= 20:
+            xs, ys, vals = xs[keep], ys[keep], vals[keep]
+            coef = _fit_envelope(xs, ys, vals, degree, upper=False, tol=0.04)
+            fitted = _poly_terms(xs, ys, degree) @ coef
+            cap = float(np.clip(np.percentile(fitted, 95), 0, 0.6))
+            return Black(coef, cap, degree)
 
-    step = window // 3
-    gy, gx = np.mgrid[step // 2 : h : step, step // 2 : w : step]
-    vals = local_min[gy, gx].astype(np.float64).ravel()
-    keep = vals < max_black
-    xs, ys, vals = gx.ravel()[keep] / w, gy.ravel()[keep] / h, vals[keep]
-    if len(vals) < 20:
-        return image  # hardly any ink - nothing to correct
-
-    # Fit the lower envelope: refit while dropping samples well above the
-    # surface (areas with only grey wash, where no true black is nearby).
-    design = _poly_terms(xs, ys, degree)
-    inliers = np.ones(len(vals), bool)
-    for _ in range(4):
-        coef, *_ = np.linalg.lstsq(design[inliers], vals[inliers], rcond=None)
-        inliers = vals - design @ coef < 10
-
-    black = np.clip(_poly_surface(coef, w, h, degree), 0, white - 80)[..., None]
-    rgb = np.asarray(image.convert("RGB")).astype(np.float32)
-    out = (rgb - black) * white / (white - black)  # never stretches too hard
-    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+    sy, sx = np.mgrid[0:h:3, 0:w:3]  # a subsample is plenty for a percentile
+    rel = gray[sy, sx].ravel() / paper.at(sx.ravel() / w, sy.ravel() / h)
+    # Capped at `max_black` too: a drawing with no black in it (a pale
+    # watercolour) must not have its darkest colour stretched to black.
+    return Black(None, float(np.clip(np.percentile(rel, 0.5), 0, max_black)))
 
 
-def set_black_point(image: Image.Image, percentile: float = 0.5) -> Image.Image:
-    """Stretch so the darkest ink is truly black, keeping paper white."""
-    black = float(np.percentile(_gray(image), percentile))
-    if black >= 254:
-        return image
-    rgb = np.asarray(image.convert("RGB")).astype(np.float32)
-    out = (rgb - black) * 255.0 / (255.0 - black)
-    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+def midtone_gamma(paper_level: float, white: int, midtones: float) -> float:
+    """The exponent of the tone curve between black and paper white.
+
+    Making the paper white multiplies a pixel by ``white / paper_level``; a
+    plain linear map does the same to every mid-tone, which is what reads as
+    bleached. With ``midtones = 1`` the exponent is chosen so a pixel at half
+    the paper brightness comes out exactly as bright as it was in the photo:
+    ``0.5 ** g * white == 0.5 * paper_level``.
+    """
+    g = 1.0 + midtones * float(np.log2(white / max(paper_level, 1.0)))
+    return min(max(g, 0.3), 3.0)
+
+
+def correct_tones(image: Image.Image, settings: ScanSettings) -> Image.Image:
+    """Even out paper and ink and map them to white and black.
+
+    Everything is decided on brightness. Each pixel's R, G and B are scaled
+    by one common factor (after the global white balance), so the hue and
+    saturation of a colour are what the photo had; `settings.saturation`
+    then changes them on purpose only. A pixel pushed past 255 is pulled
+    towards its own grey rather than clipped per channel, which would shift
+    its hue.
+
+    Raises:
+        ScanError: If the lighting is to be evened out and there is too
+            little blank paper.
+    """
+    w, h = image.size
+    paper = measure_paper(image, settings.lighting)
+    black = measure_black(image, paper, settings.even_blacks) if settings.ink > 0 else None
+    ink = np.float32(settings.ink)
+
+    gains = (1.0 / paper.tint) ** settings.neutral
+    gains = (gains / float(gains @ LUMA)).astype(np.float32)  # balance, keep brightness
+    gamma = np.float32(midtone_gamma(paper.level, settings.white, settings.midtones))
+    white = np.float32(settings.white)
+    stretch = np.float32(1.0 / (1.0 - min(max(settings.clean_paper, 0.0), 0.5)))
+    sat = np.float32(settings.saturation)
+
+    src = np.asarray(image.convert("RGB"))
+    out = np.empty_like(src)
+    for y0 in range(0, h, STRIP_ROWS):
+        rows = (y0, min(h, y0 + STRIP_ROWS))
+        rgb = src[rows[0] : rows[1]].astype(np.float32) * gains
+        luma = rgb @ LUMA
+        rel = luma / paper.surface(w, h, rows)  # 1 = paper, 0 = black
+
+        if black is not None:
+            floor = black.surface(w, h, rows) * ink
+            rel = (rel - floor) / (1 - floor)
+        rel = np.clip(rel * stretch, 0, None)
+        new_luma = np.minimum(white * rel**gamma, 255)
+
+        rgb *= (new_luma / np.maximum(luma, 0.5))[..., None]
+        if sat != 1:
+            rgb = new_luma[..., None] + sat * (rgb - new_luma[..., None])
+        top = _brightest(rgb)
+        over = top > 255
+        if over.any():  # back into range along the line to grey, keeping the hue
+            t = (255 - new_luma[over]) / (top[over] - new_luma[over])
+            rgb[over] = new_luma[over, None] + t[:, None] * (rgb[over] - new_luma[over, None])
+        out[rows[0] : rows[1]] = np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
+    return Image.fromarray(out)
 
 
 # --------------------------------------------------------------------------- #
@@ -472,12 +654,8 @@ def set_black_point(image: Image.Image, percentile: float = 0.5) -> Image.Image:
 def clean_scan(image: Image.Image, corners: Corners, settings: ScanSettings) -> Image.Image:
     """Straighten, crop and tone-correct one photo of a drawing."""
     result = straighten(image, corners, settings.inset, settings.ratio)
-    if settings.lighting:
-        result = flatten_lighting(result, settings.white)
-    if settings.blacks:
-        result = flatten_blacks(result, settings.white)
-    if settings.black_point:
-        result = set_black_point(result)
+    if settings.tones:
+        result = correct_tones(result, settings)
     return result
 
 

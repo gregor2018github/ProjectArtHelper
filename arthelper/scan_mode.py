@@ -37,6 +37,30 @@ RATIO_CHOICES = [
     "1.25   (5 : 4)",
     "1   (square)",
 ]
+# Tone presets: values as the controls hold them (percentages, paper white
+# 0-255). Picking one fills the controls; editing a control by hand shows
+# the preset it now matches, or "Custom".
+_BASE = dict(tones=True, white=250, lighting=True, neutral=100, midtones=50,
+             ink=100, even_blacks=False, saturation=100, clean_paper=0)
+PRESETS: dict[str, dict[str, bool | int]] = {
+    "Natural colours": _BASE,
+    "As in the photo": {**_BASE, "midtones": 100},
+    "Bright and clean": {**_BASE, "midtones": 0, "clean_paper": 4},
+    "Crisp ink drawing": {**_BASE, "midtones": 80, "clean_paper": 8, "even_blacks": True},
+    "Vivid colours": {**_BASE, "saturation": 125, "clean_paper": 3},
+    "Straighten only": {**_BASE, "tones": False},
+}
+DEFAULT_PRESET = "Natural colours"
+CUSTOM = "Custom"
+# (setting, label, low, high, step) for each tone spinbox, in sidebar order.
+TONE_SPINS = [
+    ("white", "Paper white (0-255)", 150, 255, 1),
+    ("neutral", "Neutral paper (%)", 0, 100, 10),
+    ("midtones", "Keep mid-tones (%)", 0, 150, 10),
+    ("ink", "Ink to black (%)", 0, 100, 10),
+    ("saturation", "Saturation (%)", 0, 200, 5),
+    ("clean_paper", "Clean paper (%)", 0, 30, 1),
+]
 OUTLINE = "#33dd66"
 SETTLE_MS = 350  # wait this long after a settings change before re-processing
 # The loupe: side in screen pixels, and magnification relative to the view. At
@@ -83,11 +107,15 @@ class ScanMode(CanvasView):
         self.var_loupe_size = tk.StringVar(value=str(LOUPE_SIZE))
         self.var_loupe_zoom = tk.StringVar(value=str(LOUPE_ZOOM))
         self.var_inset = tk.StringVar(value="0.5")
-        self.var_white = tk.StringVar(value="250")
         self.var_ratio = tk.StringVar(value=FROM_PHOTO)
-        self.var_lighting = tk.BooleanVar(value=True)
-        self.var_blacks = tk.BooleanVar(value=True)
-        self.var_black_point = tk.BooleanVar(value=True)
+        self.var_preset = tk.StringVar(value=DEFAULT_PRESET)
+        # The tone controls, keyed like the PRESETS entries.
+        self.tone_vars: dict[str, tk.Variable] = {
+            key: (tk.BooleanVar if isinstance(value, bool) else tk.StringVar)(value=value)
+            for key, value in PRESETS[DEFAULT_PRESET].items()
+        }
+        self._applying_preset = False
+        self._tone_widgets: list[ttk.Widget] = []
         self.var_info = tk.StringVar(value="No photo loaded")
         self.var_detect = tk.StringVar(value="")
         self.var_status = tk.StringVar(value="")
@@ -148,29 +176,17 @@ class ScanMode(CanvasView):
 
         ttk.Label(side, text="Paper shape (long : short side)").pack(anchor="w")
         ratio_box = ttk.Combobox(side, width=24, textvariable=self.var_ratio, values=RATIO_CHOICES)
-        ratio_box.pack(anchor="w", pady=(2, 12))
-
-        tone_row = ttk.Frame(side)
-        tone_row.pack(anchor="w", pady=(0, 12))
-        ttk.Label(tone_row, text="Trim edges (%)").grid(row=0, column=0, sticky="w")
-        ttk.Label(tone_row, text="Paper white").grid(row=0, column=1, sticky="w", padx=(16, 0))
+        ratio_box.pack(anchor="w", pady=(2, 6))
+        trim_row = ttk.Frame(side)
+        trim_row.pack(anchor="w", pady=(0, 12))
+        ttk.Label(trim_row, text="Trim edges (%)").pack(side="left")
         ttk.Spinbox(
-            tone_row, from_=0, to=10, increment=0.1, width=7, textvariable=self.var_inset,
-        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
-        ttk.Spinbox(
-            tone_row, from_=150, to=255, increment=1, width=7, textvariable=self.var_white,
-        ).grid(row=1, column=1, sticky="w", padx=(16, 0), pady=(2, 0))
-
-        for text, var in (
-            ("Even out the lighting", self.var_lighting),
-            ("Even out the blacks", self.var_blacks),
-            ("Make the darkest ink black", self.var_black_point),
-        ):
-            ttk.Checkbutton(side, text=text, variable=var).pack(anchor="w")
-
-        for var in (self.var_inset, self.var_white, self.var_ratio, self.var_lighting,
-                    self.var_blacks, self.var_black_point):
+            trim_row, from_=0, to=10, increment=0.1, width=6, textvariable=self.var_inset,
+        ).pack(side="left", padx=(8, 0))
+        for var in (self.var_inset, self.var_ratio):
             var.trace_add("write", lambda *_: self._settings_changed())
+
+        self._build_tone_controls(side)
 
         ttk.Separator(side).pack(fill="x", pady=8)
         zoom_row = ttk.Frame(side)
@@ -193,6 +209,76 @@ class ScanMode(CanvasView):
         self.make_canvas()
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", self._on_leave)
+
+    def _build_tone_controls(self, side: ttk.Frame) -> None:
+        """Preset picker, the master switch and one spinbox per tone setting."""
+        v = self.tone_vars
+        ttk.Label(side, text="Colours and tones").pack(anchor="w")
+        ttk.Combobox(
+            side, width=24, state="readonly", textvariable=self.var_preset,
+            values=list(PRESETS),
+        ).pack(anchor="w", pady=(2, 4))
+        self.var_preset.trace_add("write", lambda *_: self._apply_preset())
+        ttk.Checkbutton(
+            side, text="Correct colours and tones", variable=v["tones"],
+            command=self._update_tone_state,
+        ).pack(anchor="w", pady=(0, 4))
+
+        grid = ttk.Frame(side)
+        grid.pack(anchor="w", fill="x")
+        grid.columnconfigure(0, weight=1)
+        for row, (key, label, lo, hi, step) in enumerate(TONE_SPINS):
+            text = ttk.Label(grid, text=label)
+            text.grid(row=row, column=0, sticky="w", pady=1)
+            spin = ttk.Spinbox(grid, from_=lo, to=hi, increment=step, width=5, textvariable=v[key])
+            spin.grid(row=row, column=1, sticky="e", pady=1)
+            self._tone_widgets += [text, spin]
+        for key, label in (("lighting", "Even out the lighting"),
+                           ("even_blacks", "Even out glare on the ink")):
+            check = ttk.Checkbutton(side, text=label, variable=v[key])
+            check.pack(anchor="w")
+            self._tone_widgets.append(check)
+        ttk.Label(
+            side, foreground="#777", wraplength=210,
+            text="Mid-tones: 0 lifts everything with the paper (bright), 100 keeps "
+                 "them as in the photo. Clean paper wipes out grain and smudges.",
+        ).pack(anchor="w", pady=(4, 0))
+
+        for var in v.values():
+            var.trace_add("write", lambda *_: self._tone_changed())
+
+    def _apply_preset(self) -> None:
+        values = PRESETS.get(self.var_preset.get())
+        if values is None:  # "Custom": keep the controls as they are
+            return
+        self._applying_preset = True
+        try:
+            for key, value in values.items():
+                self.tone_vars[key].set(value)
+        finally:
+            self._applying_preset = False
+        self._update_tone_state()
+        self._settings_changed()
+
+    def _tone_changed(self) -> None:
+        """A control was edited by hand: name the preset it matches, if any."""
+        if self._applying_preset:
+            return
+        current = {key: var.get() for key, var in self.tone_vars.items()}
+        match = next((name for name, values in PRESETS.items()
+                      if all(_same(current[k], val) for k, val in values.items())), CUSTOM)
+        if self.var_preset.get() != match:
+            self._applying_preset = True  # renaming is not choosing
+            try:
+                self.var_preset.set(match)
+            finally:
+                self._applying_preset = False
+        self._settings_changed()
+
+    def _update_tone_state(self) -> None:
+        state = "normal" if self.tone_vars["tones"].get() else "disabled"
+        for widget in self._tone_widgets:
+            widget.configure(state=state)
 
     # ----------------------------------------------------------------- image
 
@@ -311,13 +397,25 @@ class ScanMode(CanvasView):
 
     @property
     def settings(self) -> ScanSettings:
+        v = self.tone_vars
+        default = PRESETS[DEFAULT_PRESET]
+
+        def percent(key: str) -> float:
+            _key, _label, lo, hi, _step = next(s for s in TONE_SPINS if s[0] == key)
+            return _number(v[key].get(), float(default[key]), lo, hi) / 100
+
         return ScanSettings(
             inset=_number(self.var_inset.get(), 0.5, 0.0, 10.0) / 100,
-            white=int(_number(self.var_white.get(), 250, 150, 255)),
             ratio=parse_ratio(self.var_ratio.get()),
-            lighting=self.var_lighting.get(),
-            blacks=self.var_blacks.get(),
-            black_point=self.var_black_point.get(),
+            tones=v["tones"].get(),
+            white=int(_number(v["white"].get(), 250, 150, 255)),
+            lighting=v["lighting"].get(),
+            neutral=percent("neutral"),
+            midtones=percent("midtones"),
+            ink=percent("ink"),
+            even_blacks=v["even_blacks"].get(),
+            saturation=percent("saturation"),
+            clean_paper=percent("clean_paper"),
         )
 
     def _settings_changed(self) -> None:
@@ -581,6 +679,16 @@ def parse_ratio(text: str) -> float | None:
     if value <= 0:
         return None
     return value if value >= 1 else 1 / value
+
+
+def _same(a: object, b: object) -> bool:
+    """Whether a control's value equals a preset's (spinboxes hold text)."""
+    if isinstance(b, bool):
+        return bool(a) == b
+    try:
+        return float(str(a).replace(",", ".")) == float(b)
+    except ValueError:
+        return False
 
 
 def _number(text: str, default: float, lo: float, hi: float) -> float:

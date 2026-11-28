@@ -38,7 +38,7 @@ no config files.
     `Background` subclasses, `shape_mask`, `render_composition`, `flatten`.
   - [scan.py](arthelper/scan.py) — pure scan clean-up (Pillow + numpy):
     `min_filter` / `max_filter`, `detect_corners`, `straighten`,
-    `flatten_lighting`, `flatten_blacks`, `set_black_point`, and the
+    `measure_paper` / `measure_black` / `correct_tones`, and the
     `clean_scan` / `clean_folder` drivers taking a `ScanSettings`.
   - [view.py](arthelper/view.py) — `CanvasView(ttk.Frame)`, the shared
     sidebar + canvas: zoom, pan, the throttled redraw, the coordinate helpers
@@ -216,8 +216,32 @@ Or double-click [run.bat](run.bat).
   saturation mask, `approxPolyDP` as Douglas-Peucker on the convex hull, and
   the warp as Pillow's `PERSPECTIVE` transform. Pillow puts pixel centres at
   +0.5, so `straighten` shifts both sides of the mapping; without that the
-  output sits half a pixel off OpenCV's. The tone steps are the script's maths
-  unchanged and match it to within rounding.
+  output sits half a pixel off OpenCV's. The tone steps no longer follow the
+  script (see the next point).
+- **Tones are corrected on brightness only.** The script's steps (divide by
+  the paper, subtract a black level per channel, stretch) bleached mid-tones
+  and over-saturated colours: on the sample drawing a grey wash went 136 ->
+  183 and the red ring (186, 70, 69) -> (234, 52, 52). `correct_tones` now
+  works out a new luminance per pixel and scales R, G and B by one common
+  factor, so hue and saturation are the photo's; a pixel pushed past 255 is
+  pulled towards its own grey, not clipped per channel. White balance is one
+  global gain per channel from the paper's tint (`neutral` blends it in).
+  Between black and paper white the curve is `rel ** gamma`, and
+  `midtone_gamma` picks gamma so that, at `midtones = 1`, half the paper
+  brightness stays as bright as in the photo. The default is 0.5: at 1 the
+  colours are right in value but read as dull against the new white paper.
+- **Black is measured on the brightest channel, not luminance**, and capped
+  at `max_black` (0.35 of the paper). On luminance a strong red passes for
+  greyed-out ink and gets darkened. The local black surface is a plane by
+  default and clipped to what it fits at the ink samples: a curved fit to
+  scattered ink bent up to 0.45 over blank paper and greyed the red ring.
+  Local black ("even out glare") is therefore off by default; the global
+  level is safe and almost always enough.
+- **Scan presets are just values for the controls** (`PRESETS` in
+  `scan_mode.py`, in the units the spinboxes show). Picking one fills them in;
+  editing one by hand renames the preset to whichever it now matches, or
+  *Custom*, with `_applying_preset` keeping the two traces from feeding each
+  other. "Straighten only" is `tones=False`, which also greys out the controls.
 - **Corners are found on a copy at most `DETECT_SIZE` px**, with the opening
   kernel scaled to match, so detection costs ~0.1 s even on a 5000 px photo;
   the warp and tone steps run at full resolution. The filter windows (41, 25,
